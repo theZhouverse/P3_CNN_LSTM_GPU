@@ -1,0 +1,57 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.backends._legacy:_Backend"
+
+[project]
+name = "cnn-lstm-gpu"
+version = "1.0.0"
+description = "CNN-LSTM-Attention stock price regression prediction with GPU acceleration (TensorFlow)."
+readme = "README.md"
+requires-python = ">=3.9"
+license = {text = "MIT"}
+keywords = [
+    "deep-learning",
+    "stock-prediction",
+    "cnn-lstm",
+    "attention-mechanism",
+    "gpu-acceleration",
+    "regression",
+    "time-series",
+    "wavelet-denoising",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+
+dependencies = [
+    "tensorflow>=2.15.0",
+    "numpy>=1.24.0",
+    "pandas>=2.0.0",
+    "openpyxl>=3.1.0",
+    "scikit-learn>=1.3.0",
+    "scipy>=1.10.0",
+    "PyWavelets>=1.4.0",
+    "bayesian-optimization>=1.4.0",
+    "matplotlib>=3.7.0",
+    "seaborn>=0.12.0",
+]
+
+[project.optional-dependencies]
+test = [
+    "pytest>=7.0",
+]
+
+[project.scripts]
+cnn-lstm-train = "src.train:main"
+cnn-lstm-predict = "src.predict:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["src"]
