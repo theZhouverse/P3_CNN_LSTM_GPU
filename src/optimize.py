@@ -1,90 +1,73 @@
-"""
-超参数优化模块 — 贝叶斯优化自动搜索 CNN-LSTM 最优超参数
-"""
+"""在与训练相同的时序折上执行贝叶斯超参数搜索。"""
 
-import os
 import numpy as np
 import tensorflow as tf
-from sklearn.model_selection import KFold
 from bayes_opt import BayesianOptimization
 
 from src.config import (
-    FEATURES, WINDOW, N_SPLITS, RANDOM_SEED,
-    BO_INIT_POINTS, BO_N_ITER, BO_PBOUNDS
+    BATCH_SIZE, N_SPLITS, RANDOM_SEED, EARLY_STOPPING_PATIENCE, TARGET_IDX,
+    BO_INIT_POINTS, BO_N_ITER, BO_PBOUNDS,
 )
-from src.model import build_cnn_lstm_model
-from src.data_loader import load_and_preprocess, create_tf_dataset
+from src.data_loader import create_tf_dataset, iter_time_series_folds, load_history
+from src.model import build_cnn_lstm_model, reset_model_state
 from src.utils import setup_logging
-from src.gpu_config import configure_gpu
-
-gpu_info = configure_gpu()
-logger = setup_logging()
 
 
 def run_hyperparameter_optimization(file_path, n_splits=N_SPLITS):
-    """
-    对指定股票数据执行贝叶斯超参数优化。
-
-    Args:
-        file_path: cleaned_*.xlsx 数据路径
-        n_splits: K-Fold 折数
-
-    Returns:
-        best_params: 最优参数字典
-        all_params: 所有参数（含搜索范围）
-    """
+    """返回按折平均价格 RMSE 选出的超参数字典。"""
+    logger = setup_logging()
     logger.info(f"加载数据: {file_path}")
-    X_seq, y_seq, _, _, _ = load_and_preprocess(file_path)
+    history = load_history(file_path)
 
-    kf = KFold(n_splits=n_splits, shuffle=True, random_state=RANDOM_SEED)
-    input_shape = (WINDOW, len(FEATURES), 1)
+    # 在所有试验间复用固定的分折、缩放和批处理。
+    datasets = []
+    for fold, data in enumerate(iter_time_series_folds(history, n_splits)):
+        train_ds = create_tf_dataset(
+            data.X_train, data.y_train, batch_size=BATCH_SIZE,
+            shuffle=True, seed=RANDOM_SEED + fold, reshuffle_each_iteration=False,
+        )
+        val_ds = create_tf_dataset(data.X_val, data.y_val, batch_size=BATCH_SIZE, shuffle=False)
+        datasets.append((train_ds, val_ds, data.X_train.shape[1:], data.scaler))
 
     def objective(filters, lstm_units_1, lstm_units_2, lstm_units_3,
                   dropout_rate, learning_rate, epochs):
-        """贝叶斯优化目标函数（最小化 CV 平均 loss）。"""
-        filters = int(filters)
-        lstm_units_1 = int(lstm_units_1)
-        lstm_units_2 = int(lstm_units_2)
-        lstm_units_3 = int(lstm_units_3)
-        epochs = int(epochs)
-
-        cv_losses = []
-        for train_idx, test_idx in kf.split(X_seq):
-            X_train, X_test = X_seq[train_idx], X_seq[test_idx]
-            y_train, y_test = y_seq[train_idx], y_seq[test_idx]
-
+        cv_errors = []
+        for fold, (train_ds, val_ds, input_shape, scaler) in enumerate(datasets):
+            reset_model_state(RANDOM_SEED + fold)
             model = build_cnn_lstm_model(
                 input_shape=input_shape,
-                filters=filters,
-                lstm_units=(lstm_units_1, lstm_units_2, lstm_units_3),
+                filters=int(filters),
+                lstm_units=(int(lstm_units_1), int(lstm_units_2), int(lstm_units_3)),
                 dropout_rate=dropout_rate,
                 learning_rate=learning_rate,
             )
+            history = model.fit(
+                train_ds,
+                validation_data=val_ds,
+                epochs=int(epochs),
+                callbacks=[
+                    tf.keras.callbacks.EarlyStopping(
+                        monitor='val_loss', patience=EARLY_STOPPING_PATIENCE,
+                    ),
+                    tf.keras.callbacks.TerminateOnNaN(),
+                ],
+                verbose=0,
+            )
+            losses = np.asarray(history.history.get('val_loss', []))
+            finite_losses = losses[np.isfinite(losses)]
+            if not finite_losses.size:
+                raise RuntimeError(f"超参数试验的 Fold {fold} 未得到有限的验证损失。")
+            # 前一日收盘价会在预测与实际值相减时抵消，只需还原缩放倍率。
+            cv_errors.append(np.sqrt(finite_losses.min()) / scaler.scale_[TARGET_IDX])
+            del model, history
+        return -float(np.mean(cv_errors))
 
-            model.fit(X_train, y_train, epochs=epochs, batch_size=32, verbose=0)
-            loss = model.evaluate(X_test, y_test, verbose=0)
-            cv_losses.append(loss)
-
-        return -np.mean(cv_losses)
-
-    optimizer = BayesianOptimization(
-        f=objective,
-        pbounds=BO_PBOUNDS,
-        random_state=1,
-    )
-
+    optimizer = BayesianOptimization(f=objective, pbounds=BO_PBOUNDS, random_state=RANDOM_SEED)
     logger.info(f"贝叶斯优化开始: init_points={BO_INIT_POINTS}, n_iter={BO_N_ITER}")
     optimizer.maximize(init_points=BO_INIT_POINTS, n_iter=BO_N_ITER)
 
-    # 提取最优参数
-    best_params = optimizer.max['params']
-    best_params['filters'] = int(best_params['filters'])
-    best_params['lstm_units_1'] = int(best_params['lstm_units_1'])
-    best_params['lstm_units_2'] = int(best_params['lstm_units_2'])
-    best_params['lstm_units_3'] = int(best_params['lstm_units_3'])
-    best_params['epochs'] = int(best_params['epochs'])
-
-    logger.info(f"最优参数: {best_params}")
-    logger.info(f"最优目标值: {-optimizer.max['target']:.6f}")
-
+    best_params = dict(optimizer.max['params'])
+    for param in ('filters', 'lstm_units_1', 'lstm_units_2', 'lstm_units_3', 'epochs'):
+        best_params[param] = int(best_params[param])
+    logger.info(f"最优参数: {best_params}，平均验证 RMSE: {-optimizer.max['target']:.6f}")
     return best_params

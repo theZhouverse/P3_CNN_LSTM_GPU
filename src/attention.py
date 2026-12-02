@@ -5,8 +5,7 @@ AttentionLayer — 自定义注意力机制层
 
 import keras
 import tensorflow as tf
-from tensorflow.keras import backend as K
-from tensorflow.keras.layers import Layer, Dense, Flatten, Activation, Dot
+from tensorflow.keras.layers import Layer, Dense
 
 
 @keras.saving.register_keras_serializable(package='CNN_LSTM_GPU')
@@ -27,11 +26,10 @@ class AttentionLayer(Layer):
 
     def call(self, inputs, **kwargs):
         query = self.dense_query(inputs)
-        attention_weights = self.dense_score(query)
-        attention_weights = Flatten()(attention_weights)
-        attention_weights = Activation('softmax')(attention_weights)
-        attention_weights = K.expand_dims(attention_weights, axis=-1)
-        return Dot(axes=[1, 1])([inputs, attention_weights])
+        attention_weights = tf.nn.softmax(self.dense_score(query), axis=1)
+        # 旧模型的外层精度来自存档，子层精度可以来自当前会话。
+        values = tf.cast(inputs, attention_weights.dtype)
+        return tf.reduce_sum(values * attention_weights, axis=1)
 
     def compute_output_shape(self, input_shape):
         return (input_shape[0], input_shape[-1])

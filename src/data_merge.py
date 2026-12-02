@@ -11,15 +11,16 @@ from src.utils import setup_logging
 logger = setup_logging()
 
 
-def merge_indicators_to_stocks():
+def merge_indicators_to_stocks(stocks=None):
     """
     从 INDICATORS_DIR 读取 9 个指标文件，合并为每只股票一个 Excel。
-    结果保存到 MERGED_DIR。
+    结果保存到 MERGED_DIR，返回成功写入的股票数。
+    stocks 为 None 时处理配置中的所有股票。
     """
     os.makedirs(MERGED_DIR, exist_ok=True)
 
-    # 初始化每只股票的空 DataFrame
-    stock_data = {stock: pd.DataFrame() for stock in STOCK_NAMES}
+    selected = set(STOCK_NAMES if stocks is None else stocks)
+    stock_data = {stock: pd.DataFrame() for stock in STOCK_NAMES if stock in selected}
 
     for indicator in FEATURES:
         filename = f'{indicator}.xlsx'
@@ -33,7 +34,7 @@ def merge_indicators_to_stocks():
             df = pd.read_excel(filepath)
             df.set_index('日期', inplace=True)
 
-            for stock in STOCK_NAMES:
+            for stock in stock_data:
                 if stock in df.columns:
                     stock_data[stock][indicator] = df[stock]
                 else:
@@ -53,7 +54,7 @@ def merge_indicators_to_stocks():
         data.to_excel(output_path)
         saved_count += 1
 
-    logger.info(f"数据合并完成：{saved_count}/{len(STOCK_NAMES)} 只股票已保存到 {MERGED_DIR}")
+    logger.info(f"数据合并完成：{saved_count}/{len(stock_data)} 只股票已保存到 {MERGED_DIR}")
     return saved_count
 
 

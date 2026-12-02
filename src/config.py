@@ -23,6 +23,7 @@ CLEANED_DIR = os.path.join(DATA_DIR, 'cleaned')
 # ========================================
 OUTPUTS_DIR = os.path.join(ROOT_DIR, 'outputs')
 MODEL_DIR = os.path.join(OUTPUTS_DIR, 'models')
+SCALER_ARCHIVE_MEMBER = 'preprocessing/scaler.pkl'
 RESULTS_DIR = os.path.join(OUTPUTS_DIR, 'results')
 FIGURES_DIR = os.path.join(OUTPUTS_DIR, 'figures')
 LOGS_DIR = os.path.join(OUTPUTS_DIR, 'logs')
@@ -64,7 +65,7 @@ EPOCHS = 64                         # 训练轮数
 
 # GPU 模式下的训练配置
 BATCH_SIZE = 64                     # GPU 增大 batch size（原 CPU: 32）
-N_SPLITS = 5                        # K-Fold 折数
+N_SPLITS = 5                        # 按时间顺序扩展训练集的验证折数
 RANDOM_SEED = 42                    # 随机种子
 
 # 回调配置

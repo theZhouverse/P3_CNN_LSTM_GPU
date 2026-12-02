@@ -4,14 +4,14 @@
 [![TensorFlow](https://img.shields.io/badge/TensorFlow-2.15+-orange.svg)](https://www.tensorflow.org/)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
-基于 **CNN-LSTM-Attention** 混合深度学习模型，对 A 股 50 只股票的收盘价进行时序回归预测。支持 GPU 加速训练（混合精度 + tf.data 管道），配有贝叶斯超参数优化和 5 折交叉验证。
+基于 **CNN-LSTM-Attention** 混合深度学习模型，对 A 股 50 只股票的收盘价进行时序回归预测。支持 GPU 混合精度和 tf.data 预取，配有贝叶斯超参数优化和 5 折按时间推进的验证。
 
 ## 模型架构
 
 ```
-Input (7 days × 9 features)
+Input (7 daily differences × 9 features, from 8 observations)
   ↓
-Conv2D + PReLU + MaxPooling2D + Dropout       ← CNN 局部特征提取
+Conv2D + PReLU + Dropout                      ← CNN 局部特征提取
   ↓
 Reshape → LSTM(63) → LSTM(43) → LSTM(25)     ← 三层LSTM时序建模
   ↓
@@ -19,16 +19,16 @@ Attention Layer                                ← 自适应权重聚焦
   ↓
 Dense(8) + PReLU → Dense(1)                   ← 回归输出
   ↓
-第8天收盘价预测值
+下一个交易日收盘价预测值
 ```
 
 ## 技术亮点
 
 - **CNN-LSTM-Attention 架构** — CNN提取局部模式，LSTM捕捉长程时序依赖，Attention聚焦关键时间步
-- **GPU 全链路加速** — 混合精度训练(mixed_float16)、tf.data预取管道、XLA编译、LossScaleOptimizer
+- **GPU 训练** — 在支持的 GPU 上使用混合精度和损失缩放，tf.data 预取批次
 - **贝叶斯超参数优化** — 自动搜索最优卷积核数、LSTM单元数、学习率等7个参数
-- **小波去噪** — db4小波3层分解 + 一阶差分，消除噪声同时保留趋势特征
-- **5-Fold交叉验证** — 稳健评估 + EarlyStopping + ReduceLROnPlateau + ModelCheckpoint
+- **小波去噪** — 仅对预测时已经可见的差分输入窗口应用 db4，目标使用实际收盘价差
+- **时序交叉验证** — 每折只用较早交易日拟合归一化器和模型，在随后一段交易日验证
 - **TensorBoard 可视化** — 实时监控训练loss曲线
 - **50只A股覆盖** — 金融、消费、制造、医药多行业，一键批量训练
 
@@ -62,6 +62,9 @@ python run_pipeline.py
 
 # 只训练单只股票
 python run_pipeline.py --stock 万科A
+
+# 已有该股票合并表时，只重新清洗和训练这一只
+python run_pipeline.py --skip-merge --stock 万科A
 ```
 
 ### 单独训练
@@ -81,12 +84,14 @@ python run_optimize.py --stock 爱旭股份
 ### 预测
 
 ```bash
-# 使用内置演示数据预测
+# 新模型默认读取该股票的清洗后数据，旧模型仍支持内置演示数据
 python run_predict.py --stock 万科A
 
 # 使用自定义数据
 python run_predict.py --stock 万科A --data /path/to/new_data.xlsx
 ```
+
+新模型需要最近至少 8 条有效交易记录，含下列 9 个原始指标。提供 `日期` 列时按日期排序，否则按文件顺序处理。新模型包自带训练时对应的归一化器。已有模型仍可加载，沿用原先的 7 行输入方式。重新训练后使用新的输入规则。
 
 ## 目录结构
 
@@ -100,7 +105,7 @@ CNN-LSTM-GPU/
 │   ├── data_merge.py       # 步骤1: 数据合并
 │   ├── data_cleaning.py    # 步骤2: 数据清洗
 │   ├── data_loader.py      # 预处理 + tf.data管道
-│   ├── train.py            # K-Fold交叉验证训练
+│   ├── train.py            # 扩展训练集的时序交叉验证
 │   ├── predict.py          # 模型加载与推理
 │   ├── optimize.py         # 贝叶斯超参数优化
 │   └── utils.py            # 小波去噪/日志/字体
@@ -144,6 +149,8 @@ CNN-LSTM-GPU/
 | MAPE | 平均绝对百分比误差 |
 | R² | 决定系数 |
 | Direction Accuracy | 涨跌方向准确率 |
+
+`Predictions` 工作表按折列出验证交易日，以当日观测收盘价计分，方向从上一条交易记录的收盘价起算。各折分数用于选择模型，属于验证结果。如果继续使用以前生成的 `data/cleaned` 表格，其历史插值和异常值处理仍会影响这些结果。可用 `run_pipeline.py --skip-merge --stock 万科A` 从现有合并表重新清洗后训练。
 
 ## 运行测试
 

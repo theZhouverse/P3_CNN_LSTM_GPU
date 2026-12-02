@@ -10,8 +10,8 @@ import argparse
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from src.config import MODEL_DIR
-from src.predict import load_model_and_scaler, predict_next_day
+from src.config import CLEANED_DIR, MODEL_DIR, WINDOW
+from src.predict import load_model_and_scaler, predict_next_day, uses_causal_preprocessing
 from src.gpu_config import configure_gpu
 from src.utils import setup_logging
 
@@ -20,8 +20,12 @@ def main():
     parser = argparse.ArgumentParser(description='CNN-LSTM-GPU 预测')
     parser.add_argument('--stock', type=str, required=True, help='股票名称')
     parser.add_argument('--data', type=str, default=None,
-                        help='新数据 Excel 路径（7行9列），不传则使用演示数据')
+                        help=(f'包含 9 个指标列的 Excel 路径，新版至少 {WINDOW + 1} 行，'
+                              f'旧版 {WINDOW} 行。默认使用清洗历史，旧版使用示例。'))
     args = parser.parse_args()
+
+    if args.data is not None and not os.path.isfile(args.data):
+        parser.error(f'输入文件不存在: {args.data}')
 
     configure_gpu()
     logger = setup_logging()
@@ -33,9 +37,15 @@ def main():
     # 加载或构造输入数据
     import pandas as pd
 
-    if args.data and os.path.exists(args.data):
-        data_df = pd.read_excel(args.data)
-        logger.info(f"从文件加载数据: {args.data}")
+    data_path = args.data
+    if data_path is None and uses_causal_preprocessing(scaler):
+        data_path = os.path.join(CLEANED_DIR, f'cleaned_{args.stock}.xlsx')
+        if not os.path.isfile(data_path):
+            parser.error(f'历史文件不存在: {data_path}。请使用 --data 指定 Excel 文件。')
+
+    if data_path is not None:
+        data_df = pd.read_excel(data_path)
+        logger.info(f"从文件加载数据: {data_path}")
     else:
         # 使用演示数据
         logger.info("使用内置演示数据")
@@ -52,7 +62,7 @@ def main():
         })
 
     predicted = predict_next_day(model, scaler, data_df)
-    logger.info(f"预测第 8 天收盘价: {predicted:.4f}")
+    logger.info(f"预测下一交易日收盘价: {predicted:.4f}")
 
 
 if __name__ == '__main__':

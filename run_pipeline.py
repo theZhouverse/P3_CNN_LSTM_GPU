@@ -22,17 +22,18 @@ from src.utils import setup_logging
 
 def run_full_pipeline(stocks=None, skip_merge=False, skip_cleaning=False):
     logger = setup_logging()
+    stocks = STOCK_NAMES if stocks is None else list(dict.fromkeys(stocks))
 
     # 步骤 1: 数据合并
     if not skip_merge:
         logger.info("=" * 60)
         logger.info("步骤 1/3: 数据合并")
         logger.info("=" * 60)
-        if not os.path.exists(INDICATORS_DIR) or not os.listdir(INDICATORS_DIR):
+        if not os.path.isdir(INDICATORS_DIR) or not os.listdir(INDICATORS_DIR):
             logger.error(f"指标数据目录为空或不存在: {INDICATORS_DIR}")
             logger.error("请先将原始数据放入 data/indicators/ 目录")
             return
-        merge_indicators_to_stocks()
+        merge_indicators_to_stocks(stocks=stocks)
     else:
         logger.info("跳过数据合并步骤。")
 
@@ -41,17 +42,25 @@ def run_full_pipeline(stocks=None, skip_merge=False, skip_cleaning=False):
         logger.info("=" * 60)
         logger.info("步骤 2/3: 数据清洗")
         logger.info("=" * 60)
-        clean_all(merge_dir=MERGED_DIR, save_plots=False)
+        try:
+            refreshed = set(clean_all(merge_dir=MERGED_DIR, save_plots=False, stocks=stocks))
+        except OSError as error:
+            logger.error(f"数据清洗未执行：{error}")
+            return
+        stocks = [stock for stock in stocks if stock in refreshed]
+        if not stocks:
+            logger.error("本次没有成功清洗的股票，停止训练。")
+            return
     else:
         logger.info("跳过数据清洗步骤。")
+        if not os.path.isdir(CLEANED_DIR):
+            logger.error(f"清洗后数据目录不存在或不是目录：{CLEANED_DIR}")
+            return
 
     # 步骤 3: 模型训练
     logger.info("=" * 60)
     logger.info("步骤 3/3: 模型训练（GPU 加速）")
     logger.info("=" * 60)
-
-    if stocks is None:
-        stocks = STOCK_NAMES
 
     for stock in stocks:
         file_path = os.path.join(CLEANED_DIR, f'cleaned_{stock}.xlsx')

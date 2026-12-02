@@ -28,6 +28,10 @@ def main():
     parser.add_argument('--batch-size', type=int, default=None,
                         help='批次大小（覆盖默认值）')
     args = parser.parse_args()
+    if args.epochs is not None and args.epochs < 1:
+        parser.error('--epochs 必须为正整数')
+    if args.batch_size is not None and args.batch_size < 1:
+        parser.error('--batch-size 必须为正整数')
 
     # 配置 GPU
     gpu_info = configure_gpu()
@@ -54,9 +58,9 @@ def main():
         stock_start = time.time()
 
         train_kwargs = {}
-        if args.epochs:
+        if args.epochs is not None:
             train_kwargs['epochs'] = args.epochs
-        if args.batch_size:
+        if args.batch_size is not None:
             train_kwargs['batch_size'] = args.batch_size
 
         result = train_single_stock(file_path, stock_name=stock, **train_kwargs)

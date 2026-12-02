@@ -1,27 +1,36 @@
 """
-CNN-LSTM-Attention 模型定义
-支持混合精度训练和多 GPU 分布式策略
+CNN-LSTM-Attention 模型定义，支持混合精度训练。
 """
 
 import tensorflow as tf
 from tensorflow.keras.models import Sequential
 from tensorflow.keras.layers import (
-    Conv2D, PReLU, MaxPooling2D, Dropout, Reshape,
-    LSTM, Dense, Flatten
+    Input, Conv2D, PReLU, Dropout, Reshape, LSTM, Dense
 )
 from tensorflow.keras.optimizers import Adam
 
 from src.attention import AttentionLayer
+from src.config import (
+    CONV_FILTERS, KERNEL_SIZE, LSTM_UNITS, DROPOUT_RATE, DENSE_UNITS, LEARNING_RATE,
+)
+
+
+def reset_model_state(seed):
+    """释放上一个模型的 Keras 状态，并保留已配置的计算精度。"""
+    policy = tf.keras.mixed_precision.global_policy()
+    tf.keras.backend.clear_session()
+    tf.keras.mixed_precision.set_global_policy(policy)
+    tf.keras.utils.set_random_seed(seed)
 
 
 def build_cnn_lstm_model(
     input_shape,
-    filters=9,
-    kernel_size=(3, 3),
-    lstm_units=(63, 43, 25),
-    dropout_rate=0.28,
-    dense_units=8,
-    learning_rate=0.0004,
+    filters=CONV_FILTERS,
+    kernel_size=KERNEL_SIZE,
+    lstm_units=tuple(LSTM_UNITS),
+    dropout_rate=DROPOUT_RATE,
+    dense_units=DENSE_UNITS,
+    learning_rate=LEARNING_RATE,
 ):
     """
     构建 CNN-LSTM-Attention 模型。
@@ -39,14 +48,11 @@ def build_cnn_lstm_model(
         编译好的 Keras Sequential 模型
     """
     model = Sequential(name='CNN_LSTM_Attention')
+    model.add(Input(shape=input_shape))
 
     # ---- CNN 局部特征提取 ----
-    model.add(Conv2D(
-        filters=filters, kernel_size=kernel_size,
-        padding='same', input_shape=input_shape
-    ))
+    model.add(Conv2D(filters=filters, kernel_size=kernel_size, padding='same'))
     model.add(PReLU())
-    model.add(MaxPooling2D(pool_size=(1, 1), strides=(1, 1)))
     model.add(Dropout(dropout_rate))
 
     # ---- Reshape 送入 LSTM ----
@@ -54,24 +60,19 @@ def build_cnn_lstm_model(
     model.add(Reshape((window, n_feat * filters)))
 
     # ---- 三层 LSTM + Attention ----
-    for i, units in enumerate(lstm_units):
-        return_seq = (i < len(lstm_units) - 1)
+    for units in lstm_units:
         model.add(LSTM(units=units, return_sequences=True))
-        # 最后一层仍然 return_sequences=True 以喂入 Attention
 
     model.add(AttentionLayer())
 
     # ---- 输出层 ----
-    model.add(Flatten())
     model.add(Dense(units=dense_units))
     model.add(PReLU())
-    model.add(Dense(units=1))
+    model.add(Dense(units=1, dtype='float32'))
 
-    # 混合精度训练时，确保最终输出为 float32
-    # (Keras 混合精度会自动处理，但显式设置更安全)
     optimizer = Adam(learning_rate=learning_rate)
     if tf.keras.mixed_precision.global_policy().name == 'mixed_float16':
         optimizer = tf.keras.mixed_precision.LossScaleOptimizer(optimizer)
 
-    model.compile(optimizer=optimizer, loss='mse')
+    model.compile(optimizer=optimizer, loss='mse', jit_compile=False)
     return model

@@ -2,28 +2,9 @@
 
 ## 1. 项目概述
 
-本项目基于 **CNN-LSTM-Attention** 深度学习模型，对 A 股 50 只股票的**收盘价**进行时序回归预测。完整技术路线：
+本项目基于 **CNN-LSTM-Attention** 深度学习模型，对 A 股 50 只股票的**收盘价**进行时序回归预测。
 
-```
-原始数据 → 指标拆分 → 按股票合并 → 数据清洗 → 一阶差分 → 小波去噪(db4)
-→ MinMax归一化 → 滑动窗口(W=7) → CNN局部特征 → 三层LSTM时序建模
-→ Attention权重聚焦 → Dense输出 → 反归一化+反差分 → 真实收盘价预测
-```
-
-### 与原始项目的改进对比
-
-| 改进项 | 原始项目 | GPU重构后 |
-|--------|---------|-----------|
-| GPU加速 | CPU训练 | 混合精度(mixed_float16) + tf.data管道 + XLA编译 |
-| 项目结构 | 7个散乱脚本 | 模块化 `src/` 包 + 入口脚本 |
-| 路径管理 | 硬编码绝对路径 | `config.py` 集中配置，自动推断根目录 |
-| 日志系统 | 无 | `logging` 双输出（控制台+文件） |
-| 训练回调 | 无 | EarlyStopping + ReduceLROnPlateau + ModelCheckpoint + TensorBoard |
-| 数据加载 | 逐文件读取 | `tf.data.Dataset` + `prefetch(AUTOTUNE)` |
-| 序列化 | 无自定义层支持 | `@register_keras_serializable` 自定义Attention层 |
-| 中文兼容 | 依赖Windows SimHei | WSL/Linux自动降级 |
-
----
+合并、清洗、训练、超参数搜索和推理都在本地运行。训练按交易日推进验证，预测复用训练时的输入窗口处理和模型包内的缩放器。
 
 ## 2. 目录结构
 
@@ -38,7 +19,7 @@ CNN-LSTM-GPU/
 │   ├── data_merge.py             # 步骤1: 指标→股票数据合并
 │   ├── data_cleaning.py          # 步骤2: 缺失值+异常值清洗
 │   ├── data_loader.py            # 差分/去噪/归一化/窗口/tf.data管道
-│   ├── train.py                  # K-Fold交叉验证训练
+│   ├── train.py                  # 按时间推进的交叉验证
 │   ├── predict.py                # 模型加载与推理预测
 │   ├── optimize.py               # 贝叶斯超参数优化
 │   └── utils.py                  # 小波去噪/日志/matplotlib配置
@@ -77,18 +58,25 @@ CNN-LSTM-GPU/
 
 ## 3. 数据流水线详解
 
-```
- ┌──────────┐    ┌──────────────┐    ┌──────────┐    ┌───────────┐
- │ raw/*.xlsx│───→│indicators/*. │───→│merged/*. │───→│cleaned/*. │
- │ (3个文件) │    │xlsx (9个)    │    │xlsx(50个)│    │xlsx (50个)│
- └──────────┘    └──────────────┘    └──────────┘    └───────────┘
-                                                           │
-                                    ┌──────────────────────┘
-                                    ▼
- ┌───────────┐    ┌───────────┐    ┌──────────────┐    ┌──────────────┐
- │ K-Fold CV │←───│ tf.data   │←───│ 滑动窗口(W=7)│←───│ 小波去噪+差分│
- │  训练评估  │    │ GPU管道   │    │ X:(N,7,9,1) │    │ + MinMax归一化│
- └───────────┘    └───────────┘    └──────────────┘    └──────────────┘
+```mermaid
+flowchart TD
+    A["1. 手动运行 run_pipeline.py"] --> B["2. 自动按交易日合并 9 个指标"]
+    I["本地数据 · indicators/*.xlsx"] --> B
+    B --> M["本地数据 · merged/*.xlsx"]
+    M --> C["3. 自动清洗 · 仅用历史记录填补特征"]
+    C --> D["本地数据 · cleaned/*.xlsx"]
+    D --> E["4. 自动构造差分窗口并按交易日分折"]
+    E --> F["5. 自动逐折训练、验证和选择模型"]
+    F --> G["6. 本地输出 · 模型包、验证表、图表"]
+    H["手动运行 run_predict.py"] --> J["自动加载模型并预测下一个交易日"]
+    G --> J
+    D --> J
+    classDef automatic fill:#e8f1ff
+    classDef manual fill:#fff4d6
+    classDef result fill:#eef2f5
+    class A,H manual
+    class B,C,E,F,J automatic
+    class I,M,D,G result
 ```
 
 ### 3.1 data_merge.py — 指标→股票合并
@@ -99,36 +87,19 @@ CNN-LSTM-GPU/
 
 ### 3.2 data_cleaning.py — 数据清洗
 
-| 处理步骤 | 方法 | 阈值/参数 |
-|---------|------|----------|
-| 缺失值 | 线性插值（基于日期索引） | - |
-| 异常值(Z-Score) | 基于IQR的稳健Z-Score | 阈值=3 |
-| 价格合理性 | 最低价≤最高价, 价格≥0 | - |
-| CCI范围约束 | 限制在[-200, 200] | threshold=200 |
-| 成交额/换手率 | 非负约束 | - |
+| 处理步骤 | 方法 | 参数 |
+|---------|------|------|
+| 缺失指标 | 用较早交易记录的有效值前向填充 | 保留有效观测收盘价 |
+| 特征异常值 | 用此前最多 60 条记录计算稳健 Z-Score | 阈值为 3 |
+| 价格合理性 | 检查价格为正值和最低价 ≤ 最高价 | 无效收盘价留空 |
+| CCI、成交额、换手率 | 对照现有取值限制筛选后前向填充 | CCI 为 ±200，成交额和换手率非负 |
 
 ### 3.3 data_loader.py — 预处理与数据管道
 
-```
-load_and_preprocess(file_path)
-  ├── 1. 读取 cleaned_*.xlsx
-  ├── 2. ffill/bfill 兜底填充
-  ├── 3. df.diff() 一阶差分
-  ├── 4. np.apply_along_axis(wavelet_denoising) 逐列小波去噪
-  ├── 5. MinMaxScaler(0,1) 归一化
-  ├── 6. 滑动窗口 WINDOW=7 → X(n,7,9,1), y(n,)
-  └── 7. 返回 X_seq, y_seq, dates_seq, scaler, df
-
-create_tf_dataset(X, y, batch_size, shuffle)
-  ├── tf.data.Dataset.from_tensor_slices(X, y)
-  ├── .shuffle(buffer_size)     # 乱序训练
-  ├── .batch(batch_size)        # GPU批次
-  └── .prefetch(AUTOTUNE)       # GPU预取，消除IO等待
-
-inverse_transform_and_diff(pred, y, scaler, df, dates)
-  ├── dummy矩阵反归一化
-  └── 收盘价 = 前日收盘价 + 差分值
-```
+1. `load_history` 读取并排序，仅用已经出现的值填充缺失的非目标指标，剔除无效收盘价和仍缺特征的行。
+2. `make_feature_windows` 从 8 条交易记录得到 7 个日差分，在各自输入窗口内作对称延拓和 db4 去噪。从最后一条输入记录到目标日的实际价差作为训练标签。
+3. `iter_time_series_folds` 用该折训练期内的原始差分拟合缩放器。该折训练和验证共用该缩放器，特征形状为 `(n, 7, 9, 1)`。
+4. `create_tf_dataset` 打包批次并预取。模型输出还原为价差后，加上预测时已知的上一条交易记录收盘价。
 
 ---
 
@@ -142,7 +113,6 @@ inverse_transform_and_diff(pred, y, scaler, df, dates)
 ├─────────────────────────────────────────────────────────┤
 │  Conv2D(filters=9, kernel=(3,3), padding='same')       │
 │  PReLU()                                                │
-│  MaxPooling2D(pool=(1,1), strides=(1,1))               │
 │  Dropout(rate=0.28)                                     │
 ├─────────────────────────────────────────────────────────┤
 │  Reshape → (batch, 7, 9*9=81)                          │
@@ -154,18 +124,17 @@ inverse_transform_and_diff(pred, y, scaler, df, dates)
 │  AttentionLayer(units=None)                             │
 │    ├── Dense(units, tanh)  → query                     │
 │    ├── Dense(1)            → scores                     │
-│    ├── Flatten + Softmax   → weights                    │
-│    └── Dot(axes=[1,1])     → weighted_sum               │
+│    ├── Softmax over time   → weights                    │
+│    └── Sum over time      → weighted_sum               │
 ├─────────────────────────────────────────────────────────┤
-│  Flatten()                                              │
 │  Dense(8) + PReLU()                                     │
-│  Dense(1)                                               │
+│  Dense(1, dtype='float32')                              │
 ├─────────────────────────────────────────────────────────┤
-│  Output: 第8天收盘价差分值                               │
+│  Output: 下一交易日收盘价差分值                               │
 └─────────────────────────────────────────────────────────┘
 ```
 
-### 4.2 超参数（贝叶斯优化后）
+### 4.2 默认训练超参数
 
 | 参数 | 值 | 说明 |
 |------|-----|------|
@@ -178,7 +147,7 @@ inverse_transform_and_diff(pred, y, scaler, df, dates)
 | LEARNING_RATE | 0.000392053 | Adam学习率 |
 | BATCH_SIZE | 64 | GPU批大小 |
 | EPOCHS | 64 | 训练轮数 |
-| N_SPLITS | 5 | K-Fold折数 |
+| N_SPLITS | 5 | 时序验证折数 |
 
 ### 4.3 AttentionLayer 序列化设计
 
@@ -206,18 +175,25 @@ class AttentionLayer(Layer):
 
 ## 5. 训练流程
 
-### 5.1 K-Fold 交叉验证（5折）
+### 5.1 时序交叉验证（5 折）
 
-```
-全量数据 → KFold(n_splits=5, shuffle=True)
-  ├── Fold 0: train(80%) / test(20%)
-  ├── Fold 1: train(80%) / test(20%)
-  ├── Fold 2: train(80%) / test(20%)
-  ├── Fold 3: train(80%) / test(20%)
-  └── Fold 4: train(80%) / test(20%)
+```mermaid
+flowchart TD
+    A["1. 本地交易记录和有标签窗口"] --> B["2. 自动划分 · 扩展历史训练期，随后一段为验证期"]
+    B --> C["3. 自动拟合 · 训练期差分的缩放器"]
+    C --> D["4. 自动训练 · 用随后验证期损失选择训练轮次"]
+    D --> E["5. 自动评估 · 只预测本折验证日期，和观测价格比较"]
+    E --> F["6. 本地结果 · 各折验证值和最低价格 RMSE 的模型包"]
+    E -.-> G["断点一 · 当前未划出独立数据评估最终选中模型"]
+    classDef automatic fill:#e8f1ff
+    classDef missing fill:#ffe7e7
+    classDef result fill:#eef2f5
+    class B,C,D,E automatic
+    class G missing
+    class A,F result
 ```
 
-每折独立训练新模型，最终取 `val_loss` 最低的模型作为最佳模型。
+后续验证日可以使用在当日预测之前已经观测到的交易记录。历史清洗文件曾使用全样本统计和双向插值。要验证新的清洗流程，应使用新流程从合并数据重新清洗。
 
 ### 5.2 回调机制
 
@@ -225,7 +201,7 @@ class AttentionLayer(Layer):
 |------|------|------|
 | EarlyStopping | patience=10 | val_loss连续10轮不降则停止 |
 | ReduceLROnPlateau | factor=0.5, patience=5 | 学习率衰减 |
-| ModelCheckpoint | save_best_only=True | 每折保存最佳模型 |
+| 保存模型 | 按折保存 | 训练结束后写入所选轮次的权重和配套缩放器 |
 | TensorBoard | histogram_freq=0 | 记录训练曲线 |
 | TerminateOnNaN | - | NaN时终止训练 |
 
@@ -238,65 +214,25 @@ class AttentionLayer(Layer):
 | RMSE | sqrt(MSE) | 均方根误差 |
 | MAPE | 100*mean(|(y-ŷ)/y|) | 平均绝对百分比误差 |
 | R² | 1 - SSres/SStot | 决定系数 |
-| Direction Accuracy | accuracy(sign(Δy), sign(Δŷ)) | 涨跌方向准确率 |
+| Direction Accuracy | accuracy(sign(y − 上一日收盘价), sign(ŷ − 上一日收盘价)) | 涨跌方向准确率 |
 
 ---
 
 ## 6. GPU 加速策略
 
-### 6.1 gpu_config.py — 三阶段加速
+### 6.1 gpu_config.py — 设备和混合精度
 
-```
-configure_gpu()
-  ├── 1. 显存增长: set_memory_growth(gpu, True)
-  │      → 按需分配，避免一次占满
-  ├── 2. 混合精度: set_global_policy('mixed_float16')
-  │      → 计算用float16加速，关键路径保持float32
-  └── 3. XLA编译: @tf.function(jit_compile=True)
-         → 图优化 + 算子融合
-
-get_strategy()
-  └── 多GPU时返回 MirroredStrategy()，否则默认策略
-```
-
-### 6.2 model.py — LossScaleOptimizer
-
-混合精度训练时，梯度可能下溢到0。使用 `LossScaleOptimizer` 动态缩放loss，防止梯度消失：
-
-```python
-if tf.keras.mixed_precision.global_policy().name == 'mixed_float16':
-    optimizer = tf.keras.mixed_precision.LossScaleOptimizer(Adam(lr))
-```
-
-### 6.3 data_loader.py — tf.data GPU管道
-
-```python
-ds = tf.data.Dataset.from_tensor_slices((X, y))
-ds = ds.shuffle(buffer_size)  # CPU端乱序
-ds = ds.batch(64)             # CPU端组batch
-ds = ds.prefetch(AUTOTUNE)    # GPU异步预取下一batch
-```
-
-`prefetch` 使 GPU 在训练当前 batch 时，CPU 已准备好下一个 batch，消除数据等待。
-
----
+`configure_gpu()` 检测 TensorFlow 可用设备。GPU 模式按需分配显存，在支持的设备（计算能力至少 7.0）上启用 `mixed_float16`。训练从 `tf.data` 预取批次，回归输出保持 `float32`。Keras 使用动态损失缩放，当前编译显式关闭 XLA。
 
 ## 7. 预测流程
 
-### 7.1 单步预测（第8天收盘价）
+### 7.1 下一个交易日
 
-```
-predict_next_day(model, scaler, last_7_days_data, last_close_price)
-  ├── 1. 提取FEATURES列 → MinMax归一化
-  ├── 2. reshape → (1, 7, 9, 1)
-  ├── 3. model.predict → 归一化差分值
-  ├── 4. dummy矩阵反归一化 → 真实差分值
-  └── 5. 收盘价 = last_close_price + 差分值
-```
+新模型从模型包读取对应的缩放器。输入是最近至少 8 条原始价格和指标记录。模型对最后一个已知窗口输出归一化价差，反变换后加上最后一条实际收盘价。旧模型包使用独立的 `scaler.pkl`，并兼容旧版 7 行输入。
 
-### 7.2 回测模式
+### 7.2 历史批量预测
 
-`predict_from_dataframe(model, scaler, df)` — 对完整DataFrame逐日滑动窗口预测，输出所有天的预测值序列。
+`predict_from_dataframe` 一次构造历史窗口，再调用一次 Keras 批处理接口。已训练模型被复用到传入的所有历史日期。需要训练期和验证期按时间隔离的评估时，使用训练生成的 `Predictions` 工作表。
 
 ---
 
@@ -304,7 +240,7 @@ predict_next_day(model, scaler, last_7_days_data, last_close_price)
 
 基于 `bayesian-optimization` 库，对7个超参数进行自动搜索：
 
-| 参数 | 搜索范围 | 优化结果 | 类型 |
+| 参数 | 搜索范围 | 当前默认值 | 类型 |
 |------|---------|---------|------|
 | filters | [8, 32] | 9 | int |
 | lstm_units_1 | [16, 64] | 63 | int |
@@ -314,7 +250,7 @@ predict_next_day(model, scaler, last_7_days_data, last_close_price)
 | learning_rate | [1e-4, 1e-3] | 3.92e-4 | float |
 | epochs | [30, 70] | 64 | int |
 
-配置: init_points=5, n_iter=10（共15次采样），5-Fold CV 平均loss作为目标函数。
+默认搜索 15 次（5 次初始采样、10 次贝叶斯迭代）。候选参数复用同一套时序折，以各折原始价格尺度下的平均 RMSE 为目标。搜索只输出最优参数。
 
 ---
 
@@ -351,7 +287,7 @@ tensorflow>=2.15.0   # 深度学习框架(GPU)
 numpy>=1.24.0        # 数值计算
 pandas>=2.0.0        # 数据处理
 openpyxl>=3.1.0      # Excel读写
-scikit-learn>=1.3.0  # 预处理/KFold/评估指标
+scikit-learn>=1.3.0  # 预处理/时序分折/评估指标
 scipy>=1.10.0        # 科学计算
 PyWavelets>=1.4.0    # 小波变换(db4)
 bayesian-optimization>=1.4.0  # 贝叶斯优化

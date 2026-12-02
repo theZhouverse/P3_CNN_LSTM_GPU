@@ -37,30 +37,48 @@ def setup_logging(name='cnn_lstm_gpu', log_file=None):
     return logger
 
 
-def wavelet_denoising(data, wavelet=WAVELET, level=WAVELET_LEVEL):
+def wavelet_denoising(data, wavelet=WAVELET, level=WAVELET_LEVEL, *, pad_to_level=False):
     """
     多贝西小波去噪 (db4)。
 
     Args:
-        data: 1-D numpy array
+        data: numpy 数组，沿最后一轴独立去噪
         wavelet: 小波基名称
         level: 分解层数
+        pad_to_level: 使用序列本身的对称延拓达到分解所需的长度
 
     Returns:
-        去噪后的 1-D numpy array
+        与输入形状相同的去噪数组
     """
+    data = np.asarray(data)
+    original_length = data.shape[-1]
+    left_pad = 0
+    if pad_to_level:
+        min_length = (pywt.Wavelet(wavelet).dec_len - 1) * (2 ** level)
+        padding = max(min_length - original_length, 0)
+        left_pad = padding // 2
+        pad_width = [(0, 0)] * (data.ndim - 1) + [(left_pad, padding - left_pad)]
+        data = np.pad(data, pad_width, mode='symmetric')
+
     coeffs = pywt.wavedec(data, wavelet, level=level)
-    threshold = WAVELET_THRESHOLD_FACTOR
-    coeffs[1:] = [pywt.threshold(c, np.std(c) * threshold, mode='soft') for c in coeffs[1:]]
-    return pywt.waverec(coeffs, wavelet)[:len(data)]
+    for index, detail in enumerate(coeffs[1:], start=1):
+        cutoff = np.std(detail, axis=-1, keepdims=True) * WAVELET_THRESHOLD_FACTOR
+        # 部分 PyWavelets 版本在阈值和系数均为零时会返回 NaN。
+        safe_cutoff = np.where(cutoff == 0, 1, cutoff)
+        thresholded = pywt.threshold(detail, safe_cutoff, mode='soft')
+        coeffs[index] = np.where(cutoff == 0, detail, thresholded)
+    reconstructed = pywt.waverec(coeffs, wavelet)
+    return reconstructed[..., left_pad:left_pad + original_length]
 
 
 def configure_matplotlib():
     """配置 matplotlib 中文字体（WSL/Linux 环境自动降级）。"""
     import matplotlib
-    try:
-        matplotlib.rcParams['font.family'] = 'SimHei'
-        matplotlib.rcParams['axes.unicode_minus'] = False
-    except (ValueError, KeyError):
-        # Linux / WSL 无 SimHei 时，不设置中文字体
-        pass
+    from matplotlib import font_manager
+
+    installed_fonts = {font.name for font in font_manager.fontManager.ttflist}
+    for name in ('SimHei', 'Microsoft YaHei', 'Noto Sans CJK SC', 'WenQuanYi Micro Hei'):
+        if name in installed_fonts:
+            matplotlib.rcParams['font.family'] = name
+            break
+    matplotlib.rcParams['axes.unicode_minus'] = False
